@@ -99,7 +99,11 @@ object MusicXmlParser {
         val builder = factory.newDocumentBuilder().apply {
             setEntityResolver { _, _ -> InputSource(StringReader("")) }
         }
-        val doc = builder.parse(InputSource(StringReader(xml)))
+        val cleanXml = xml.trimStart('\uFEFF', ' ', '\t', '\r', '\n').let { s ->
+            val firstTag = s.indexOf('<')
+            if (firstTag > 0) s.substring(firstTag) else s
+        }
+        val doc = builder.parse(InputSource(StringReader(cleanXml)))
         val root = doc.documentElement
 
         val workTitle = root.firstChildElement("work")?.firstChildElement("work-title")?.textContent?.trim()
@@ -333,7 +337,8 @@ object MusicXmlParser {
                             val noteType = if (typeText != null) NoteType.fromXml(typeText) else NoteType.fromDurationBeats(durBeats).first
 
                             val hand = when {
-                                currentStaves >= 2 -> if (staff == 2) Hand.LEFT else Hand.RIGHT
+                                staff >= 2 -> Hand.LEFT
+                                currentStaves >= 2 -> Hand.RIGHT
                                 partIndex >= 1 -> Hand.LEFT
                                 pitch != null && pitch.midiNumber < 60 -> Hand.LEFT
                                 else -> Hand.RIGHT
@@ -369,16 +374,35 @@ object MusicXmlParser {
             }
         }
 
+        var activeTsForRest = globalTime
         val measures = measureOrder.map { num ->
             val meta = measureMetaMap[num]
-            val notes = (measureNotesMap[num] ?: emptyList())
-                .sortedWith(compareBy({ it.startBeatInMeasure }, { it.staff }, { -(it.pitch?.midiNumber ?: 0) }))
+            meta?.timeSignature?.let { activeTsForRest = it }
+            val notes = (measureNotesMap[num] ?: mutableListOf()).toMutableList()
+            val mQuarter = activeTsForRest.measureQuarterBeats
+            val (rt, rd) = NoteType.fromDurationBeats(mQuarter)
+            if (notes.none { it.hand == Hand.RIGHT }) {
+                notes.add(ScoreNote("${scoreId}_m${num}_r_rest", null, true, Hand.RIGHT, 1, 1, 0.0, mQuarter, rt, rd))
+            }
+            if (notes.none { it.hand == Hand.LEFT }) {
+                notes.add(ScoreNote("${scoreId}_m${num}_l_rest", null, true, Hand.LEFT, 2, 2, 0.0, mQuarter, rt, rd))
+            }
             ScoreMeasure(
                 number = num,
-                notes = notes,
+                notes = notes.sortedWith(compareBy({ it.startBeatInMeasure }, { it.staff }, { -(it.pitch?.midiNumber ?: 0) })),
                 keySignature = meta?.keySignature,
                 timeSignature = meta?.timeSignature,
                 tempoBpm = meta?.tempoBpm
+            )
+        }.ifEmpty {
+            listOf(
+                ScoreMeasure(
+                    number = 1,
+                    notes = listOf(
+                        ScoreNote("${scoreId}_m1_r_rest", null, true, Hand.RIGHT, 1, 1, 0.0, globalTime.measureQuarterBeats, NoteType.WHOLE),
+                        ScoreNote("${scoreId}_m1_l_rest", null, true, Hand.LEFT, 2, 2, 0.0, globalTime.measureQuarterBeats, NoteType.WHOLE)
+                    )
+                )
             )
         }
 

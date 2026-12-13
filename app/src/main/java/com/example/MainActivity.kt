@@ -146,6 +146,7 @@ fun PianoStudioAppShell(
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val audioImportInfo by viewModel.audioImportInfo.collectAsStateWithLifecycle()
     val transcriptionState by viewModel.transcriptionState.collectAsStateWithLifecycle()
+    val sheetConversionState by viewModel.sheetConversionState.collectAsStateWithLifecycle()
     val pendingSharedMedia by viewModel.pendingSharedMedia.collectAsStateWithLifecycle()
     val onlineCatalog by viewModel.onlineCatalog.collectAsStateWithLifecycle()
 
@@ -187,6 +188,13 @@ fun PianoStudioAppShell(
             }
             launchSingleTop = true
             restoreState = true
+        }
+    }
+
+    fun navigateBack() {
+        studioFullscreen = false
+        if (!navController.popBackStack()) {
+            navigateTo(StudioDestination.LIBRARY)
         }
     }
 
@@ -477,6 +485,7 @@ fun PianoStudioAppShell(
                             playbackState = playbackState,
                             playbackEngine = viewModel.playbackEngine,
                             viewModel = viewModel,
+                            sheetConversionState = sheetConversionState,
                             onExportMusicXmlClick = { title ->
                                 val safeName = title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").ifBlank { "score" }
                                 musicXmlExporter.launch("$safeName.musicxml")
@@ -489,6 +498,7 @@ fun PianoStudioAppShell(
                                 val safeName = title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").ifBlank { "score" }
                                 pdfExporter.launch("$safeName.pdf")
                             },
+                            onBack = ::navigateBack,
                             onNavigateToLibrary = { navigateTo(StudioDestination.LIBRARY) },
                             onNavigateToPlayer = { navigateTo(StudioDestination.PLAYER) },
                             onNavigateToAiLab = { navigateTo(StudioDestination.AI_LAB) },
@@ -504,8 +514,11 @@ fun PianoStudioAppShell(
                             playbackEngine = viewModel.playbackEngine,
                             sampleLoadState = sampleLoadState,
                             connectedMidiDevices = connectedMidiDevices,
+                            sheetConversionState = sheetConversionState,
                             onRetrySamples = viewModel::retrySampleDownload,
                             onOpenLoopDialog = { showGlobalLoopDialog = true },
+                            onBack = ::navigateBack,
+                            onConvertActiveReference = viewModel::convertActiveReferenceToNotation,
                             onNavigateToScore = { navigateTo(StudioDestination.STUDIO) }
                         )
                     }
@@ -514,7 +527,10 @@ fun PianoStudioAppShell(
                         VirtualHandsScreen(
                             activeContent = activeContent,
                             playbackState = playbackState,
-                            playbackEngine = viewModel.playbackEngine
+                            playbackEngine = viewModel.playbackEngine,
+                            sheetConversionState = sheetConversionState,
+                            onBack = ::navigateBack,
+                            onConvertActiveReference = viewModel::convertActiveReferenceToNotation
                         )
                     }
 
@@ -523,6 +539,10 @@ fun PianoStudioAppShell(
                             audioImportInfo = audioImportInfo,
                             transcriptionState = transcriptionState,
                             pendingSharedFileName = pendingSharedMedia?.second,
+                            onBack = ::navigateBack,
+                            onPickSheetFileForOmr = {
+                                scoreFileImporter.launch(arrayOf("application/pdf", "image/*"))
+                            },
                             onPickVideoForTranscription = {
                                 videoTranscribePicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)

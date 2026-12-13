@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiTranscriptionUiState
 import com.example.ai.GeminiPianoTranscriber
+import com.example.ai.SheetConversionUiState
 import com.example.audio.HandPlaybackMode
 import com.example.audio.MidiInputController
 import com.example.audio.PianoAudioEngine
@@ -134,10 +135,14 @@ class PianoStudioViewModel(application: Application) : AndroidViewModel(applicat
     private val _transcriptionState = MutableStateFlow<AiTranscriptionUiState>(AiTranscriptionUiState.Idle)
     val transcriptionState: StateFlow<AiTranscriptionUiState> = _transcriptionState.asStateFlow()
 
+    private val _sheetConversionState = MutableStateFlow<SheetConversionUiState>(SheetConversionUiState.Idle)
+    val sheetConversionState: StateFlow<SheetConversionUiState> = _sheetConversionState.asStateFlow()
+
     private val _pendingSharedMedia = MutableStateFlow<Pair<Uri, String>?>(null)
     val pendingSharedMedia: StateFlow<Pair<Uri, String>?> = _pendingSharedMedia.asStateFlow()
 
     private var transcriptionJob: Job? = null
+    private var sheetConversionJob: Job? = null
 
     private val _onlineCatalog = MutableStateFlow(
         OnlineCatalogState(items = onlineRepository.getVerifiedMutopiaCatalog())
@@ -253,9 +258,18 @@ class PianoStudioViewModel(application: Application) : AndroidViewModel(applicat
             _isLoadingScore.value = true
             try {
                 val entity = repository.importDocumentFromUri(uri)
-                _statusMessage.value = "Imported \"${entity.title}\""
+                _statusMessage.value = when (entity.sourceFormat) {
+                    ScoreFormat.PDF_REFERENCE.name, ScoreFormat.IMAGE_REFERENCE.name ->
+                        "Đã nhập \"${entity.title}\" — đang chuyển AI sang Waterfall, Sheet & Bàn tay..."
+                    else -> "Đã nhập \"${entity.title}\" (sẵn sàng Sheet, Waterfall & Bàn tay)"
+                }
                 openScore(entity.id) {
                     onImported()
+                }
+                if (entity.sourceFormat == ScoreFormat.PDF_REFERENCE.name ||
+                    entity.sourceFormat == ScoreFormat.IMAGE_REFERENCE.name
+                ) {
+                    convertEntityToNotation(entity)
                 }
             } catch (e: Exception) {
                 _statusMessage.value = e.message ?: "Unable to import selected file."
@@ -297,9 +311,20 @@ class PianoStudioViewModel(application: Application) : AndroidViewModel(applicat
                     customComposer = item.composer,
                     customGenre = item.genre
                 )
-                _statusMessage.value = "Downloaded & added \"${entity.title}\""
+                _statusMessage.value = if (entity.sourceFormat == ScoreFormat.PDF_REFERENCE.name ||
+                    entity.sourceFormat == ScoreFormat.IMAGE_REFERENCE.name
+                ) {
+                    "Đã tải \"${entity.title}\" — đang chuyển sang Waterfall, Sheet & Bàn tay..."
+                } else {
+                    "Đã tải \"${entity.title}\" (sẵn sàng chơi ngay)"
+                }
                 openScore(entity.id) {
                     onImported()
+                }
+                if (entity.sourceFormat == ScoreFormat.PDF_REFERENCE.name ||
+                    entity.sourceFormat == ScoreFormat.IMAGE_REFERENCE.name
+                ) {
+                    convertEntityToNotation(entity)
                 }
             } catch (e: Exception) {
                 _statusMessage.value = "Download failed: ${e.message ?: "Network error"}"
@@ -327,14 +352,108 @@ class PianoStudioViewModel(application: Application) : AndroidViewModel(applicat
                     customComposer = customComposer,
                     customGenre = customGenre
                 )
-                _statusMessage.value = "Downloaded \"${entity.title}\" to library"
+                _statusMessage.value = "Đã tải \"${entity.title}\" vào thư viện"
                 openScore(entity.id) {
                     onImported()
+                }
+                if (entity.sourceFormat == ScoreFormat.PDF_REFERENCE.name ||
+                    entity.sourceFormat == ScoreFormat.IMAGE_REFERENCE.name
+                ) {
+                    convertEntityToNotation(entity)
                 }
             } catch (e: Exception) {
                 _statusMessage.value = "URL download failed: ${e.message ?: "Invalid or unreachable file"}"
             } finally {
                 _isLoadingScore.value = false
+            }
+        }
+    }
+
+    fun convertActiveReferenceToNotation() {
+        val entity = when (val c = _activeContent.value) {
+            is LoadedScoreContent.PdfReference -> c.entity
+            is LoadedScoreContent.ImageReference -> c.entity
+            else -> return
+        }
+        convertEntityToNotation(entity)
+    }
+
+    fun cancelSheetConversion() {
+        sheetConversionJob?.cancel()
+        sheetConversionJob = null
+        _sheetConversionState.value = SheetConversionUiState.Idle
+    }
+
+    private fun convertEntityToNotation(entity: ScoreEntity) {
+        val isPdf = entity.sourceFormat == ScoreFormat.PDF_REFERENCE.name
+        val isImage = entity.sourceFormat == ScoreFormat.IMAGE_REFERENCE.name
+        if (!isPdf && !isImage) return
+
+        val file = File(entity.storagePath)
+        if (!file.exists()) {
+            _sheetConversionState.value = SheetConversionUiState.Error(
+                entityId = entity.id,
+                title = entity.title,
+                message = "Không tìm thấy tệp bản nhạc trên máy."
+            )
+            return
+        }
+
+        sheetConversionJob?.cancel()
+        sheetConversionJob = viewModelScope.launch {
+            _sheetConversionState.value = SheetConversionUiState.Converting(
+                entityId = entity.id,
+                title = entity.title,
+                detail = if (isPdf) "Đang quét các trang PDF bằng AI OMR..." else "Đang nhận diện khuông nhạc từ ảnh...",
+                streamedChars = 0
+            )
+            try {
+                val (scoreDoc, report) = transcriber.transcribeSheetFile(
+                    file = file,
+                    title = entity.title,
+                    isPdf = isPdf
+                ) { chars ->
+                    val current = _sheetConversionState.value
+                    if (current is SheetConversionUiState.Converting && current.entityId == entity.id) {
+                        _sheetConversionState.value = current.copy(streamedChars = chars)
+                    }
+                }
+                val finalDoc = scoreDoc.copy(
+                    id = entity.id,
+                    title = entity.title.ifBlank { scoreDoc.title },
+                    composer = entity.composer.takeIf {
+                        it.isNotBlank() && it != "PDF Sheet Music" && it != "Image Sheet"
+                    } ?: scoreDoc.composer
+                )
+                val updatedEntity = repository.saveConvertedScoreForEntity(entity.id, finalDoc)
+                val currentActiveId = when (val c = _activeContent.value) {
+                    is LoadedScoreContent.PdfReference -> c.entity.id
+                    is LoadedScoreContent.ImageReference -> c.entity.id
+                    is LoadedScoreContent.Notation -> c.entity.id
+                    null -> null
+                }
+                if (currentActiveId == entity.id) {
+                    _activeContent.value = LoadedScoreContent.Notation(finalDoc, updatedEntity)
+                    playbackEngine.loadScore(finalDoc)
+                }
+                _sheetConversionState.value = SheetConversionUiState.Idle
+                _statusMessage.value =
+                    "Đã chuyển \"${finalDoc.title}\" (${report.measureCount} ô nhịp) → Sheet, Waterfall & Bàn tay!"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TimeoutCancellationException) {
+                _sheetConversionState.value = SheetConversionUiState.Error(
+                    entityId = entity.id,
+                    title = entity.title,
+                    message = "AI xử lý PDF/ảnh quá thời gian. Hãy thử lại."
+                )
+            } catch (e: Exception) {
+                Log.e("PianoStudioViewModel", "Sheet OMR conversion failed", e)
+                _sheetConversionState.value = SheetConversionUiState.Error(
+                    entityId = entity.id,
+                    title = entity.title,
+                    message = e.localizedMessage ?: "Không thể chuyển PDF/ảnh sang nốt nhạc."
+                )
             }
         }
     }

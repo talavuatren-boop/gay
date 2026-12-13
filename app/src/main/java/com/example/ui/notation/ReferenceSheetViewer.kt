@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,8 +17,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,13 +35,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.SheetConversionUiState
 import com.example.ui.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import kotlin.math.abs
 
 @Composable
@@ -46,6 +52,10 @@ fun ReferenceSheetViewer(
     file: File,
     title: String,
     isPdf: Boolean,
+    conversionState: SheetConversionUiState = SheetConversionUiState.Idle,
+    onBack: () -> Unit,
+    onConvertToNotation: () -> Unit,
+    onCancelConversion: () -> Unit = {},
     onNavigateToAiLab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -54,6 +64,7 @@ fun ReferenceSheetViewer(
     var continuousScroll by remember(file) { mutableStateOf(true) }
     var zoom by remember(file) { mutableFloatStateOf(1.0f) }
     var loadError by remember(file) { mutableStateOf<String?>(null) }
+    var retryTrigger by remember(file) { mutableIntStateOf(0) }
 
     // Store Compose ImageBitmap without manual .recycle() so draw passes never touch recycled bitmaps
     val pageImages = remember(file) { mutableStateMapOf<Int, ImageBitmap>() }
@@ -63,120 +74,130 @@ fun ReferenceSheetViewer(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    // Initial load: determine pageCount or decode downsampled PNG/JPG safely
-    LaunchedEffect(file, isPdf) {
-        withContext(Dispatchers.IO) {
-            try {
-                if (isPdf) {
-                    pdfMutex.withLock {
-                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                            PdfRenderer(pfd).use { pdf ->
-                                val total = pdf.pageCount.coerceAtLeast(1)
-                                withContext(Dispatchers.Main) { pageCount = total }
-                                val preRender = minOf(2, total)
-                                for (i in 0 until preRender) {
-                                    if (!pageImages.containsKey(i)) {
-                                        pdf.openPage(i).use { page ->
-                                            val pw = page.width.coerceAtLeast(1)
-                                            val ph = page.height.coerceAtLeast(1)
-                                            val targetW = 1240
-                                            val targetH = ((targetW.toFloat() / pw) * ph).toInt().coerceIn(120, 2400)
-                                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                            bmp.eraseColor(android.graphics.Color.WHITE)
-                                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                            val img = bmp.asImageBitmap()
-                                            withContext(Dispatchers.Main) { pageImages[i] = img }
+    // Single sequential loader + page window renderer: never cancels PdfRenderer.openPage mid-flight
+    LaunchedEffect(file, isPdf, retryTrigger) {
+        loadError = null
+        try {
+            if (!file.exists() || file.length() <= 0L) {
+                throw IllegalStateException("Không tìm thấy tệp hoặc tệp rỗng.")
+            }
+
+            if (!isPdf) {
+                val img = withContext(Dispatchers.IO) {
+                    val decoded = decodeDownsampledImage(file, maxDim = 2048)
+                        ?: throw IllegalStateException("Ảnh bản nhạc bị hỏng hoặc không hỗ trợ.")
+                    decoded.asImageBitmap()
+                }
+                pageCount = 1
+                singleImage = img
+                return@LaunchedEffect
+            }
+
+            val total = withContext(Dispatchers.IO) {
+                if (!hasValidPdfSignature(file)) {
+                    throw IllegalStateException("Tệp không đúng định dạng PDF (có thể là trang web lỗi).")
+                }
+                pdfMutex.withLock {
+                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { pdf ->
+                            pdf.pageCount.coerceAtLeast(1)
+                        }
+                    }
+                }
+            }
+            pageCount = total
+
+            snapshotFlow { currentPage }
+                .distinctUntilChanged()
+                .collect { targetPage ->
+                    withContext(Dispatchers.IO) {
+                        pdfMutex.withLock {
+                            if (!file.exists()) return@withLock
+                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                                PdfRenderer(pfd).use { pdf ->
+                                    val safeTotal = pdf.pageCount.coerceAtLeast(1)
+                                    val start = (targetPage - 1).coerceAtLeast(0)
+                                    val end = (targetPage + 3).coerceAtMost(safeTotal - 1)
+                                    for (idx in start..end) {
+                                        if (!pageImages.containsKey(idx)) {
+                                            pdf.openPage(idx).use { page ->
+                                                val pw = page.width.coerceAtLeast(1)
+                                                val ph = page.height.coerceAtLeast(1)
+                                                val targetW = 1240
+                                                val targetH = ((targetW.toFloat() / pw) * ph).toInt().coerceIn(120, 2400)
+                                                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                                                bmp.eraseColor(android.graphics.Color.WHITE)
+                                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                                val img = bmp.asImageBitmap()
+                                                withContext(Dispatchers.Main) { pageImages[idx] = img }
+                                            }
                                         }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        val keysToDrop = pageImages.keys.filter { abs(it - targetPage) > 4 }
+                                        keysToDrop.forEach { pageImages.remove(it) }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    val decoded = decodeDownsampledImage(file, maxDim = 2048)
-                        ?: throw IllegalStateException("Corrupted or unsupported image")
-                    val img = decoded.asImageBitmap()
-                    withContext(Dispatchers.Main) {
-                        pageCount = 1
-                        singleImage = img
-                    }
                 }
-                withContext(Dispatchers.Main) { loadError = null }
-            } catch (e: Throwable) {
-                withContext(Dispatchers.Main) {
-                    loadError = "Unable to open sheet file: ${e.message ?: "File error"}"
-                }
-            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            loadError = "Lỗi đọc bản nhạc: ${e.message ?: "Không thể mở tệp"}"
         }
     }
 
     // Track current visible page in continuous scroll mode
-    LaunchedEffect(listState.firstVisibleItemIndex, continuousScroll) {
-        if (continuousScroll && isPdf) {
+    LaunchedEffect(listState.firstVisibleItemIndex, continuousScroll, pageCount) {
+        if (continuousScroll && isPdf && pageCount > 0) {
             currentPage = listState.firstVisibleItemIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         }
     }
 
-    // Synchronized lazy page rendering + sliding window eviction (prevents OOM on long PDFs)
-    LaunchedEffect(file, isPdf, pageCount, currentPage) {
-        if (!isPdf || loadError != null) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            runCatching {
-                pdfMutex.withLock {
-                    if (!file.exists()) return@withLock
-                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                        PdfRenderer(pfd).use { pdf ->
-                            val start = (currentPage - 1).coerceAtLeast(0)
-                            val end = (currentPage + 3).coerceAtMost(pdf.pageCount - 1)
-                            for (idx in start..end) {
-                                if (!pageImages.containsKey(idx)) {
-                                    pdf.openPage(idx).use { page ->
-                                        val pw = page.width.coerceAtLeast(1)
-                                        val ph = page.height.coerceAtLeast(1)
-                                        val targetW = 1240
-                                        val targetH = ((targetW.toFloat() / pw) * ph).toInt().coerceIn(120, 2400)
-                                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                        bmp.eraseColor(android.graphics.Color.WHITE)
-                                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                        val img = bmp.asImageBitmap()
-                                        withContext(Dispatchers.Main) { pageImages[idx] = img }
-                                    }
-                                }
-                            }
-                            withContext(Dispatchers.Main) {
-                                val keysToDrop = pageImages.keys.filter { abs(it - currentPage) > 4 }
-                                keysToDrop.forEach { pageImages.remove(it) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    val isConverting = conversionState is SheetConversionUiState.Converting
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(StudioBg)
     ) {
+        // Two-Row Clean Header with Prominent Back Button & Controls
         Surface(
             color = StudioSurface,
             border = BorderStroke(1.dp, StudioBorder),
             shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp)
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("reference_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Quay về",
+                                tint = StudioTextPrimary
+                            )
+                        }
+
                         Surface(
                             color = MuseBlueContainer,
                             shape = RoundedCornerShape(50)
@@ -186,9 +207,10 @@ fun ReferenceSheetViewer(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MuseBlueBright,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
+
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = title,
@@ -198,82 +220,229 @@ fun ReferenceSheetViewer(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (isPdf) "$pageCount pages · Native PDF Reader" else "Sheet Image Viewer",
+                                text = if (isPdf) "$pageCount trang · Trình đọc PDF" else "Ảnh bản nhạc",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = StudioTextSecondary
                             )
                         }
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    Button(
+                        onClick = onConvertToNotation,
+                        enabled = !isConverting && loadError == null,
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ChampagneGold,
+                            contentColor = StudioBg
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .testTag("convert_reference_ai_button")
                     ) {
-                        if (isPdf && pageCount > 1) {
-                            IconButton(
-                                onClick = {
-                                    val prev = (currentPage - 1).coerceAtLeast(0)
-                                    currentPage = prev
-                                    if (continuousScroll) scope.launch { listState.animateScrollToItem(prev) }
-                                },
-                                enabled = currentPage > 0,
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "Previous page", modifier = Modifier.size(18.dp))
-                            }
-                            Text(
-                                text = "${currentPage + 1}/$pageCount",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StudioTextPrimary
+                        if (isConverting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = StudioBg
                             )
-                            IconButton(
-                                onClick = {
-                                    val next = (currentPage + 1).coerceAtMost(pageCount - 1)
-                                    currentPage = next
-                                    if (continuousScroll) scope.launch { listState.animateScrollToItem(next) }
-                                },
-                                enabled = currentPage < pageCount - 1,
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Next page", modifier = Modifier.size(18.dp))
-                            }
+                        } else {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                         }
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (isConverting) "Đang chuyển..." else "Chuyển AI",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
 
-                        if (isPdf && pageCount > 1) {
-                            FilterChip(
-                                selected = continuousScroll,
-                                onClick = { continuousScroll = !continuousScroll },
-                                shape = RoundedCornerShape(50),
-                                label = { Text(if (continuousScroll) "Scroll" else "Single", style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            )
-                        }
-
+                // Row 2: Page switcher + Scroll/Single + Zoom
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isPdf && pageCount > 1) {
                         IconButton(
-                            onClick = { zoom = (zoom - 0.2f).coerceAtLeast(0.75f) },
-                            modifier = Modifier.size(30.dp)
+                            onClick = {
+                                val prev = (currentPage - 1).coerceAtLeast(0)
+                                currentPage = prev
+                                if (continuousScroll) scope.launch { listState.animateScrollToItem(prev) }
+                            },
+                            enabled = currentPage > 0,
+                            modifier = Modifier.size(34.dp)
                         ) {
-                            Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "Trang trước", modifier = Modifier.size(18.dp))
                         }
                         Text(
-                            text = "${(zoom * 100).toInt()}%",
+                            text = "${currentPage + 1}/$pageCount",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MuseBlueBright,
-                            modifier = Modifier.testTag("pdf_zoom_label")
+                            color = StudioTextPrimary
                         )
                         IconButton(
-                            onClick = { zoom = (zoom + 0.2f).coerceAtMost(2.5f) },
-                            modifier = Modifier.size(30.dp)
+                            onClick = {
+                                val next = (currentPage + 1).coerceAtMost(pageCount - 1)
+                                currentPage = next
+                                if (continuousScroll) scope.launch { listState.animateScrollToItem(next) }
+                            },
+                            enabled = currentPage < pageCount - 1,
+                            modifier = Modifier.size(34.dp)
                         ) {
-                            Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Trang sau", modifier = Modifier.size(18.dp))
                         }
-                        TextButton(
-                            onClick = { zoom = 1.0f },
+
+                        FilterChip(
+                            selected = continuousScroll,
+                            onClick = { continuousScroll = !continuousScroll },
                             shape = RoundedCornerShape(50),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp)
+                            label = {
+                                Text(
+                                    if (continuousScroll) "Cuộn dọc" else "Từng trang",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+
+                    IconButton(
+                        onClick = { zoom = (zoom - 0.2f).coerceAtLeast(0.75f) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Outlined.ZoomOut, contentDescription = "Thu nhỏ", modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = "${(zoom * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MuseBlueBright,
+                        modifier = Modifier.testTag("pdf_zoom_label")
+                    )
+                    IconButton(
+                        onClick = { zoom = (zoom + 0.2f).coerceAtMost(2.5f) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Outlined.ZoomIn, contentDescription = "Phóng to", modifier = Modifier.size(16.dp))
+                    }
+                    TextButton(
+                        onClick = { zoom = 1.0f },
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("Vừa khung", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    }
+                }
+            }
+        }
+
+        // AI Conversion Progress / CTA Strip
+        if (loadError == null) {
+            when (conversionState) {
+                is SheetConversionUiState.Converting -> {
+                    Surface(
+                        color = ChampagneGoldContainer.copy(alpha = 0.85f),
+                        border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("Fit", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = conversionState.detail,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ChampagneGoldBright,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onCancelConversion, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text("Hủy", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                                }
+                            }
+                            LinearProgressIndicator(
+                                color = ChampagneGoldBright,
+                                trackColor = StudioBg,
+                                modifier = Modifier.fillMaxWidth().height(3.dp)
+                            )
+                            if (conversionState.streamedChars > 0) {
+                                Text(
+                                    text = "Đang dựng nốt nhạc, tay trái/phải & bàn đạp (${conversionState.streamedChars} ký tự)...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+                is SheetConversionUiState.Error -> {
+                    Surface(
+                        color = Color(0xFF281317),
+                        border = BorderStroke(0.8.dp, StudioError.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = StudioError, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = conversionState.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onConvertToNotation) {
+                                Text("Thử lại", style = MaterialTheme.typography.labelMedium, color = ChampagneGoldBright)
+                            }
+                        }
+                    }
+                }
+                SheetConversionUiState.Idle -> {
+                    Surface(
+                        color = StudioSurfaceElevated,
+                        border = BorderStroke(0.8.dp, StudioHairlineGold.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .clickable(onClick = onConvertToNotation)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = ChampagneGoldBright, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "Chuyển bản PDF/ảnh này sang Sheet, Waterfall & Bàn tay 3D",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "Chuyển ngay",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ChampagneGoldBright,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }
@@ -293,10 +462,24 @@ fun ReferenceSheetViewer(
 
             if (loadError != null) {
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = StudioError, modifier = Modifier.size(32.dp))
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = StudioError, modifier = Modifier.size(36.dp))
                         Text(loadError!!, color = StudioError, style = MaterialTheme.typography.bodyMedium)
-                        OutlinedButton(onClick = onNavigateToAiLab, shape = RoundedCornerShape(12.dp)) { Text("Inspect Tools") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = onBack, shape = RoundedCornerShape(12.dp)) {
+                                Text("Quay về")
+                            }
+                            Button(
+                                onClick = { retryTrigger++ },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = MuseBlue)
+                            ) {
+                                Text("Thử lại")
+                            }
+                            OutlinedButton(onClick = onNavigateToAiLab, shape = RoundedCornerShape(12.dp)) {
+                                Text("AI Tools")
+                            }
+                        }
                     }
                 }
             } else if (isPdf) {
@@ -331,7 +514,7 @@ fun ReferenceSheetViewer(
                     }
                 } else {
                     val img = pageImages[currentPage]
-                    val singlePageVScroll = rememberScrollState(currentPage)
+                    val singlePageVScroll = rememberScrollState(0)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -382,6 +565,18 @@ fun ReferenceSheetViewer(
             }
         }
     }
+}
+
+private fun hasValidPdfSignature(file: File): Boolean {
+    return runCatching {
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(1024)
+            val read = input.read(buf)
+            if (read < 5) return@use false
+            val head = buf.copyOfRange(0, read).toString(Charsets.US_ASCII)
+            head.contains("%PDF-")
+        }
+    }.getOrDefault(false)
 }
 
 private fun decodeDownsampledImage(file: File, maxDim: Int): Bitmap? {
@@ -448,7 +643,7 @@ private fun PdfSheetPageCard(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(color = MuseBlue, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
-                    Text("Rendering page $pageNumber...", style = MaterialTheme.typography.labelSmall, color = MusicInkSubtle)
+                    Text("Đang tải trang $pageNumber...", style = MaterialTheme.typography.labelSmall, color = MusicInkSubtle)
                 }
             }
         }

@@ -24,16 +24,34 @@ object MidiCodec {
         fileName: String,
         scoreId: String = UUID.randomUUID().toString()
     ): ScoreDocument {
-        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
         if (bytes.size < 14) throw IllegalArgumentException("Invalid MIDI file")
+
+        var midiBytes = bytes
+        // Unwrap RIFF RMID container if present
+        if (bytes.size > 20 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+        ) {
+            val mthdIdx = findAsciiMarker(bytes, "MThd")
+            if (mthdIdx > 0) {
+                midiBytes = bytes.copyOfRange(mthdIdx, bytes.size)
+            }
+        }
+
+        val buf = ByteBuffer.wrap(midiBytes).order(ByteOrder.BIG_ENDIAN)
+        if (buf.remaining() < 14) throw IllegalArgumentException("Invalid MIDI file")
 
         val headerTag = ByteArray(4).also { buf.get(it) }.toString(Charsets.US_ASCII)
         if (headerTag != "MThd") throw IllegalArgumentException("Missing MThd MIDI header")
-        val headerLen = buf.int
+        val headerLen = buf.int.coerceAtLeast(6)
         val format = buf.short.toInt() and 0xFFFF
         val numTracks = buf.short.toInt() and 0xFFFF
         val division = buf.short.toInt() and 0xFFFF
-        if (headerLen > 6) buf.position(buf.position() + (headerLen - 6))
+        if (headerLen > 6 && buf.remaining() >= (headerLen - 6)) {
+            buf.position(buf.position() + (headerLen - 6))
+        }
 
         val ppq = if ((division and 0x8000) == 0) division.coerceAtLeast(1) else 480
 
@@ -48,32 +66,45 @@ object MidiCodec {
         val rawNotes = mutableListOf<RawMidiNote>()
         val rawPedalTicks = mutableListOf<Triple<Long, Boolean, PedalType>>()
 
-        for (trackIdx in 0 until numTracks) {
-            if (buf.remaining() < 8) break
+        var tracksRead = 0
+        while (tracksRead < numTracks && buf.remaining() >= 8) {
             val tag = ByteArray(4).also { buf.get(it) }.toString(Charsets.US_ASCII)
-            val trackLen = buf.int.coerceAtLeast(0)
-            if (tag != "MTrk" || trackLen > buf.remaining()) break
-
-            val trackEnd = buf.position() + trackLen
+            val trackLen = buf.int.coerceIn(0, buf.remaining())
+            val trackEnd = (buf.position() + trackLen).coerceAtMost(buf.limit())
+            if (tag != "MTrk") {
+                buf.position(trackEnd)
+                continue
+            }
+            val trackIdx = tracksRead++
             var tick = 0L
             var runningStatus = 0
             val activeNotes = mutableMapOf<Pair<Int, Int>, Pair<Long, Int>>() // (channel, note) -> (startTick, vel)
 
             while (buf.position() < trackEnd) {
-                val delta = readVlq(buf)
+                val delta = readVlq(buf).coerceAtLeast(0)
                 tick += delta
                 if (buf.position() >= trackEnd) break
 
-                var status = buf.get().toInt() and 0xFF
-                if (status < 0x80) {
-                    buf.position(buf.position() - 1)
-                    status = runningStatus
-                } else if (status < 0xF0) {
-                    runningStatus = status
+                val rawByte = buf.get().toInt() and 0xFF
+                val status: Int
+                if (rawByte < 0x80) {
+                    if (runningStatus in 0x80..0xEF) {
+                        buf.position(buf.position() - 1)
+                        status = runningStatus
+                    } else {
+                        // Orphaned data byte with no active running status: skip safely to prevent infinite loop
+                        continue
+                    }
+                } else {
+                    status = rawByte
+                    if (status < 0xF0) {
+                        runningStatus = status
+                    } else if (status in 0xF0..0xF7 || status == 0xFF) {
+                        runningStatus = 0
+                    }
                 }
 
                 if (status == 0xFF) {
-                    // Meta event
                     if (buf.position() >= trackEnd) break
                     val metaType = buf.get().toInt() and 0xFF
                     val len = readVlq(buf).coerceIn(0, (trackEnd - buf.position()).coerceAtLeast(0))
@@ -104,15 +135,27 @@ object MidiCodec {
                             }
                         }
                         0x59 -> if (len >= 2 && !hasKey) {
-                            val fifths = data[0].toInt() // signed byte
+                            val fifths = data[0].toByte().toInt() // signed byte -7..+7
                             val mode = if ((data[1].toInt() and 0xFF) == 1) "minor" else "major"
                             initialKey = KeySignature(fifths.coerceIn(-7, 7), mode)
                             hasKey = true
+                        }
+                        0x2F -> {
+                            buf.position(trackEnd)
+                            break
                         }
                     }
                 } else if (status == 0xF0 || status == 0xF7) {
                     val len = readVlq(buf).coerceIn(0, (trackEnd - buf.position()).coerceAtLeast(0))
                     buf.position(buf.position() + len)
+                } else if (status >= 0xF0) {
+                    val skipBytes = when (status) {
+                        0xF2 -> 2
+                        0xF1, 0xF3 -> 1
+                        else -> 0
+                    }
+                    val actualSkip = skipBytes.coerceAtMost((trackEnd - buf.position()).coerceAtLeast(0))
+                    buf.position(buf.position() + actualSkip)
                 } else {
                     val eventType = status and 0xF0
                     val channel = status and 0x0F
@@ -121,8 +164,24 @@ object MidiCodec {
                             if (buf.position() + 2 > trackEnd) break
                             val d1 = buf.get().toInt() and 0x7F
                             val d2 = buf.get().toInt() and 0x7F
+                            if (channel == 9) {
+                                // Skip GM percussion channel 10 so drum hits do not map to piano keys
+                                continue
+                            }
                             if (eventType == 0x90 && d2 > 0) {
-                                activeNotes[channel to d1] = tick to d2
+                                val prev = activeNotes.put(channel to d1, tick to d2)
+                                if (prev != null) {
+                                    rawNotes.add(
+                                        RawMidiNote(
+                                            trackIndex = trackIdx,
+                                            channel = channel,
+                                            midi = d1.coerceIn(21, 108),
+                                            velocity = prev.second,
+                                            startTick = prev.first,
+                                            endTick = max(tick, prev.first + (ppq / 8))
+                                        )
+                                    )
+                                }
                             } else if (eventType == 0x80 || (eventType == 0x90 && d2 == 0)) {
                                 val start = activeNotes.remove(channel to d1)
                                 if (start != null) {
@@ -130,7 +189,7 @@ object MidiCodec {
                                         RawMidiNote(
                                             trackIndex = trackIdx,
                                             channel = channel,
-                                            midi = d1,
+                                            midi = d1.coerceIn(21, 108),
                                             velocity = start.second,
                                             startTick = start.first,
                                             endTick = max(tick, start.first + (ppq / 8))
@@ -152,18 +211,35 @@ object MidiCodec {
                     }
                 }
             }
+            // Close any dangling notes left open at end of track
+            activeNotes.forEach { (chMidi, startInfo) ->
+                rawNotes.add(
+                    RawMidiNote(
+                        trackIndex = trackIdx,
+                        channel = chMidi.first,
+                        midi = chMidi.second.coerceIn(21, 108),
+                        velocity = startInfo.second,
+                        startTick = startInfo.first,
+                        endTick = max(tick, startInfo.first + (ppq / 4))
+                    )
+                )
+            }
             buf.position(trackEnd)
         }
 
-        // Close dangling notes
         val measureQuarterBeats = initialTime.measureQuarterBeats
-        val totalBeats = if (rawNotes.isEmpty()) 4.0 else {
+        val totalBeats = if (rawNotes.isEmpty()) measureQuarterBeats else {
             rawNotes.maxOf { it.endTick.toDouble() / ppq }
         }
         val numMeasures = ((totalBeats / measureQuarterBeats) + 0.999).toInt().coerceIn(1, 2000)
 
-        // Heuristic: if Format 1 has multiple non-empty note tracks, map first note track to RIGHT, second to LEFT
-        val noteTracks = rawNotes.map { it.trackIndex }.distinct().sorted()
+        // Heuristic: if Format 1 has 2 non-empty note tracks, assign higher average pitch track to RIGHT
+        val trackAvgPitch = rawNotes.groupBy { it.trackIndex }
+            .mapValues { (_, list) -> list.map { it.midi }.average() }
+        val twoTrackRightIdx = if (format == 1 && trackAvgPitch.size == 2) {
+            trackAvgPitch.maxByOrNull { it.value }?.key
+        } else null
+
         val preferFlat = initialKey.fifths < 0
         val measureNotes = Array(numMeasures) { mutableListOf<ScoreNote>() }
         var noteSeq = 0
@@ -173,14 +249,13 @@ object MidiCodec {
             val durBeatsRaw = snapBeat((raw.endTick - raw.startTick).toDouble() / ppq).coerceAtLeast(0.25)
             val mIdx = (startBeatGlobal / measureQuarterBeats).toInt().coerceIn(0, numMeasures - 1)
             val startInMeasure = snapBeat(startBeatGlobal - mIdx * measureQuarterBeats)
+                .coerceIn(0.0, (measureQuarterBeats - 0.125).coerceAtLeast(0.0))
             val remainingInMeasure = (measureQuarterBeats - startInMeasure).coerceAtLeast(0.25)
             val clampedDur = durBeatsRaw.coerceAtMost(remainingInMeasure)
             val (noteType, dotted) = NoteType.fromDurationBeats(clampedDur)
             val pitch = Pitch.fromMidi(raw.midi, preferFlat = preferFlat)
             val hand = when {
-                format == 1 && noteTracks.size >= 2 -> {
-                    if (raw.trackIndex == noteTracks[0]) Hand.RIGHT else Hand.LEFT
-                }
+                twoTrackRightIdx != null -> if (raw.trackIndex == twoTrackRightIdx) Hand.RIGHT else Hand.LEFT
                 raw.midi >= 60 -> Hand.RIGHT
                 else -> Hand.LEFT
             }
@@ -212,10 +287,44 @@ object MidiCodec {
             )
         }
 
+        val (wholeRestType, wholeRestDotted) = NoteType.fromDurationBeats(measureQuarterBeats)
         val measures = (0 until numMeasures).map { idx ->
+            val list = measureNotes[idx]
+            if (list.none { it.hand == Hand.RIGHT }) {
+                list.add(
+                    ScoreNote(
+                        id = "${scoreId}_m${idx + 1}_r_rest",
+                        pitch = null,
+                        isRest = true,
+                        hand = Hand.RIGHT,
+                        staff = 1,
+                        voice = 1,
+                        startBeatInMeasure = 0.0,
+                        durationBeats = measureQuarterBeats,
+                        noteType = wholeRestType,
+                        dotted = wholeRestDotted
+                    )
+                )
+            }
+            if (list.none { it.hand == Hand.LEFT }) {
+                list.add(
+                    ScoreNote(
+                        id = "${scoreId}_m${idx + 1}_l_rest",
+                        pitch = null,
+                        isRest = true,
+                        hand = Hand.LEFT,
+                        staff = 2,
+                        voice = 2,
+                        startBeatInMeasure = 0.0,
+                        durationBeats = measureQuarterBeats,
+                        noteType = wholeRestType,
+                        dotted = wholeRestDotted
+                    )
+                )
+            }
             ScoreMeasure(
                 number = idx + 1,
-                notes = measureNotes[idx].sortedWith(
+                notes = list.sortedWith(
                     compareBy({ it.startBeatInMeasure }, { it.staff }, { -(it.pitch?.midiNumber ?: 0) })
                 )
             )
@@ -425,4 +534,21 @@ object MidiCodec {
         ((v ushr 8) and 0xFF).toByte(),
         (v and 0xFF).toByte()
     )
+
+    private fun findAsciiMarker(bytes: ByteArray, marker: String): Int {
+        val target = marker.toByteArray(Charsets.US_ASCII)
+        if (target.isEmpty() || bytes.size < target.size) return -1
+        val limit = (bytes.size - target.size).coerceAtMost(4096)
+        for (i in 0..limit) {
+            var matched = true
+            for (j in target.indices) {
+                if (bytes[i + j] != target[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return i
+        }
+        return -1
+    }
 }

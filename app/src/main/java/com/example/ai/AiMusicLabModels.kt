@@ -82,6 +82,22 @@ sealed interface AiTranscriptionUiState {
     ) : AiTranscriptionUiState
 }
 
+sealed interface SheetConversionUiState {
+    data object Idle : SheetConversionUiState
+    data class Converting(
+        val entityId: String,
+        val title: String,
+        val detail: String,
+        val streamedChars: Int = 0
+    ) : SheetConversionUiState
+
+    data class Error(
+        val entityId: String,
+        val title: String,
+        val message: String
+    ) : SheetConversionUiState
+}
+
 interface AudioStemSeparationService {
     val isConfigured: Boolean
     val requiredBackendDescription: String
@@ -124,11 +140,11 @@ class UnconfiguredBackendRegistry {
     }
 
     val pdfOmr = object : PdfOmrRecognitionService {
-        override val isConfigured = false
+        override val isConfigured = true
         override val requiredBackendDescription =
-            "Requires an Optical Music Recognition backend (e.g., Audiveris / Oemer) to convert PDF sheet images into MusicXML."
+            "Powered by Firebase AI Logic (Gemini Multimodal Sheet OMR -> Score, Waterfall & 3D Hands)."
         override suspend fun recognizePdfToMusicXml(pdfFile: File): Result<ScoreDocument> =
-            Result.failure(UnsupportedOperationException(requiredBackendDescription))
+            Result.failure(UnsupportedOperationException("Use GeminiPianoTranscriber.transcribeSheetFile for PDF/Image OMR."))
     }
 
     val scoreVerification = object : ScoreVerificationService {

@@ -2,12 +2,15 @@ package com.example.ai
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
 import com.example.music.fingering.FingeringAnalyzer
@@ -131,16 +134,17 @@ class GeminiPianoTranscriber(private val context: Context) {
     }
 
     private val systemPrompt = """
-        You are an expert concert pianist, music engraver, and polyphonic audio-to-score transcriber.
-        Transcribe the provided piano video or audio recording into an accurate two-hand Grand Staff piano score.
+        You are an expert concert pianist, music engraver, Optical Music Recognition (OMR) specialist, and polyphonic audio-to-score transcriber.
+        Transcribe the provided piano video, audio recording, or sheet music (PDF pages / score image) into an accurate two-hand Grand Staff piano score.
         Requirements:
         1. Identify the exact musical KEY SIGNATURE (keyFifths -7..7 and keyMode major/minor), TIME SIGNATURE (timeBeats/timeBeatType), and TEMPO (tempoBpm).
-        2. If video frames show a piano keyboard, Synthesia/waterfall bars, hand positions, or sheet music, use BOTH visual keyboard/finger/key cues AND audio pitch cues to lock in exact octaves, chord voicings, RH vs LH hand assignment, and accidentals.
-        3. Use proper enharmonic spelling (step & alter) consistent with the detected key signature (e.g. Bb in F major/D minor; F# and C# in D major).
-        4. Include realistic sustain pedal events (down=true for Ped., down=false for *) on harmonic changes when sustain is audible or appropriate.
-        5. Assign ergonomic piano fingerings (1..5) and accurate velocities (vel) for expressive dynamics.
-        6. Quantize beat offsets cleanly to musical subdivisions (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, etc.) so notation stays readable and strictly inside each measure.
-        7. Write musicalAnalysis in clear Vietnamese summarizing detected key, meter, tempo, chord progression, and left/right hand phrasing.
+        2. When reading sheet music images/PDF pages, transcribe EVERY printed treble (RH) and bass (LH) note, chord, rest timing, tie, accidental, and pedal marking measure by measure in strict left-to-right, top-to-bottom system order.
+        3. When analyzing video frames showing a piano keyboard or waterfall bars, use BOTH visual keyboard/finger/key cues AND audio pitch cues to lock in exact octaves, chord voicings, RH vs LH hand assignment, and accidentals.
+        4. Use proper enharmonic spelling (step & alter) consistent with the detected key signature (e.g. Bb in F major/D minor; F# and C# in D major).
+        5. Include realistic sustain pedal events (down=true for Ped., down=false for *) on harmonic changes when notated, audible, or musically appropriate.
+        6. Assign ergonomic piano fingerings (1..5) and accurate velocities (vel) for expressive dynamics.
+        7. Quantize beat offsets cleanly to musical subdivisions (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, etc.) so notation stays readable and strictly inside each measure.
+        8. Write musicalAnalysis in clear Vietnamese summarizing detected key, meter, tempo, chord progression, and left/right hand phrasing.
     """.trimIndent()
 
     private val primaryModel by lazy {
@@ -292,6 +296,128 @@ class GeminiPianoTranscriber(private val context: Context) {
         }
 
         return parseJsonToScore(jsonText, payload)
+    }
+
+    suspend fun transcribeSheetFile(
+        file: File,
+        title: String,
+        isPdf: Boolean,
+        onStreamProgress: (Int) -> Unit
+    ): Pair<ScoreDocument, AiTranscriptionReport> {
+        val (pageBitmaps, totalPages) = withContext(Dispatchers.IO) {
+            if (!file.exists()) {
+                throw IllegalStateException("Không tìm thấy tệp bản nhạc trên thiết bị.")
+            }
+            if (isPdf) {
+                renderPdfPagesForOmr(file, maxPages = 6)
+            } else {
+                val bmp = decodeImageForOmr(file, maxDim = 1600)
+                    ?: throw IllegalArgumentException("Không thể đọc ảnh bản nhạc này.")
+                listOf(bmp) to 1
+            }
+        }
+
+        if (pageBitmaps.isEmpty()) {
+            throw IllegalStateException("Không thể trích xuất trang nào từ bản nhạc để nhận diện.")
+        }
+
+        val sourceLabel = if (isPdf) {
+            "PDF OMR (${pageBitmaps.size}/$totalPages trang)"
+        } else {
+            "Ảnh bản nhạc OMR"
+        }
+
+        val promptContent = content {
+            pageBitmaps.forEach { bmp ->
+                image(bmp)
+            }
+            text(
+                "Perform accurate Optical Music Recognition (OMR) on these ${pageBitmaps.size} piano sheet music page image(s) " +
+                    "for \"$title\" ($sourceLabel). Read the grand staff (Treble=R, Bass=L), key signature, time signature, " +
+                    "tempo marking, measure-by-measure notes, chords, accidentals, ties, pedal symbols, and fingerings " +
+                    "in strict reading order (up to 48 complete measures)."
+            )
+        }
+
+        val jsonText = try {
+            runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(promptContent).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                        onStreamProgress(buffer.length)
+                    }
+                }
+                buffer.toString()
+            }
+        } finally {
+            pageBitmaps.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Mô hình AI không trả về dữ liệu nốt nhạc từ PDF/ảnh này.")
+        }
+
+        val payload = PreparedMediaPayload(
+            fileName = title,
+            sourceLabel = sourceLabel,
+            durationMs = 0L,
+            inlineBytes = null,
+            inlineMimeType = null,
+            keyframes = emptyList()
+        )
+        val (doc, report) = parseJsonToScore(jsonText, payload)
+        return doc to report.copy(usedVisualKeyframes = true)
+    }
+
+    private fun renderPdfPagesForOmr(file: File, maxPages: Int): Pair<List<Bitmap>, Int> {
+        val bitmaps = ArrayList<Bitmap>(maxPages)
+        var totalPages = 0
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { pdf ->
+                    totalPages = pdf.pageCount
+                    if (totalPages <= 0) {
+                        throw IllegalArgumentException("Tệp PDF không có trang nào.")
+                    }
+                    val renderCount = minOf(maxPages, totalPages)
+                    for (i in 0 until renderCount) {
+                        pdf.openPage(i).use { page ->
+                            val pw = page.width.coerceAtLeast(1)
+                            val ph = page.height.coerceAtLeast(1)
+                            val targetW = 1100
+                            val targetH = ((targetW.toFloat() / pw) * ph).toInt().coerceIn(200, 2200)
+                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            bmp.eraseColor(android.graphics.Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            bitmaps.add(bmp)
+                        }
+                    }
+                }
+            }
+            return bitmaps to totalPages
+        } catch (t: Throwable) {
+            bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            throw t
+        }
+    }
+
+    private fun decodeImageForOmr(file: File, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxDim || bounds.outHeight / (sample * 2) >= maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
     private fun parseJsonToScore(

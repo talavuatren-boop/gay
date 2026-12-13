@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -41,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
+import com.example.ai.SheetConversionUiState
 import com.example.audio.HandPlaybackMode
 import com.example.audio.PlaybackEngine
 import com.example.audio.PlaybackState
@@ -63,8 +65,11 @@ fun PianoPlayerScreen(
     playbackEngine: PlaybackEngine,
     sampleLoadState: SampleLoadState = SampleLoadState.Idle,
     connectedMidiDevices: List<String> = emptyList(),
+    sheetConversionState: SheetConversionUiState = SheetConversionUiState.Idle,
     onRetrySamples: () -> Unit = {},
     onOpenLoopDialog: () -> Unit,
+    onBack: () -> Unit = {},
+    onConvertActiveReference: () -> Unit = {},
     onNavigateToScore: () -> Unit
 ) {
     val score = (activeContent as? LoadedScoreContent.Notation)?.score
@@ -109,15 +114,27 @@ fun PianoPlayerScreen(
                                 listOf(StudioHeroTop.copy(alpha = 0.72f), StudioSurface)
                             )
                         )
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("player_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Quay về",
+                                tint = StudioTextPrimary
+                            )
+                        }
                         val dotColor = when (sampleLoadState) {
                             is SampleLoadState.Ready -> StudioSuccess
                             is SampleLoadState.Error -> ChampagneGold
@@ -232,6 +249,46 @@ fun PianoPlayerScreen(
                     )
                 }
                 HorizontalDivider(thickness = 0.6.dp, color = StudioBorder.copy(alpha = 0.65f))
+            }
+        }
+
+        // Reference PDF/Image notice if user switches to Waterfall before AI conversion finishes
+        if (score == null && (activeContent is LoadedScoreContent.PdfReference || activeContent is LoadedScoreContent.ImageReference)) {
+            val isConverting = sheetConversionState is SheetConversionUiState.Converting
+            Surface(
+                color = ChampagneGoldContainer.copy(alpha = 0.85f),
+                border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isConverting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ChampagneGoldBright)
+                    } else {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = ChampagneGoldBright, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = if (isConverting) {
+                            "AI đang chuyển PDF/ảnh sang nốt nhạc Waterfall..."
+                        } else {
+                            "Bản PDF/Ảnh chưa có dữ liệu nốt nhạc Waterfall."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!isConverting) {
+                        TextButton(onClick = onConvertActiveReference, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("Chuyển AI", style = MaterialTheme.typography.labelMedium, color = ChampagneGoldBright, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         }
 

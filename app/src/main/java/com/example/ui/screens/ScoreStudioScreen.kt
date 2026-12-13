@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
@@ -29,6 +30,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.SheetConversionUiState
 import com.example.audio.HandPlaybackMode
 import com.example.audio.PlaybackEngine
 import com.example.audio.PlaybackState
@@ -59,9 +61,11 @@ fun ScoreStudioScreen(
     playbackState: PlaybackState,
     playbackEngine: PlaybackEngine,
     viewModel: PianoStudioViewModel,
+    sheetConversionState: SheetConversionUiState = SheetConversionUiState.Idle,
     onExportMusicXmlClick: (String) -> Unit,
     onExportMidiClick: (String) -> Unit,
     onExportPdfClick: (String) -> Unit,
+    onBack: () -> Unit,
     onNavigateToLibrary: () -> Unit,
     onNavigateToPlayer: () -> Unit,
     onNavigateToAiLab: () -> Unit,
@@ -112,15 +116,23 @@ fun ScoreStudioScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = StudioTextSecondary
                             )
-                            Button(
-                                onClick = onNavigateToLibrary,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MuseBlue,
-                                    contentColor = StudioTextPrimary
-                                )
-                            ) {
-                                Text("Go to Library")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = onBack,
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Quay về")
+                                }
+                                Button(
+                                    onClick = onNavigateToLibrary,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MuseBlue,
+                                        contentColor = StudioTextPrimary
+                                    )
+                                ) {
+                                    Text("Go to Library")
+                                }
                             }
                         }
                     }
@@ -132,6 +144,10 @@ fun ScoreStudioScreen(
                 file = activeContent.file,
                 title = activeContent.entity.title,
                 isPdf = true,
+                conversionState = sheetConversionState,
+                onBack = onBack,
+                onConvertToNotation = viewModel::convertActiveReferenceToNotation,
+                onCancelConversion = viewModel::cancelSheetConversion,
                 onNavigateToAiLab = onNavigateToAiLab
             )
         }
@@ -140,6 +156,10 @@ fun ScoreStudioScreen(
                 file = activeContent.file,
                 title = activeContent.entity.title,
                 isPdf = false,
+                conversionState = sheetConversionState,
+                onBack = onBack,
+                onConvertToNotation = viewModel::convertActiveReferenceToNotation,
+                onCancelConversion = viewModel::cancelSheetConversion,
                 onNavigateToAiLab = onNavigateToAiLab
             )
         }
@@ -152,6 +172,7 @@ fun ScoreStudioScreen(
                 onExportMusicXmlClick = { onExportMusicXmlClick(activeContent.score.title) },
                 onExportMidiClick = { onExportMidiClick(activeContent.score.title) },
                 onExportPdfClick = { onExportPdfClick(activeContent.score.title) },
+                onBack = onBack,
                 onNavigateToPlayer = onNavigateToPlayer,
                 fullscreen = fullscreen,
                 onToggleFullscreen = onToggleFullscreen
@@ -170,6 +191,7 @@ private fun NotationScoreStudioContent(
     onExportMusicXmlClick: () -> Unit,
     onExportMidiClick: () -> Unit,
     onExportPdfClick: () -> Unit,
+    onBack: () -> Unit,
     onNavigateToPlayer: () -> Unit,
     fullscreen: Boolean,
     onToggleFullscreen: (Boolean) -> Unit
@@ -287,10 +309,23 @@ private fun NotationScoreStudioContent(
                                     listOf(StudioHeroTop.copy(alpha = 0.65f), StudioSurface)
                                 )
                             )
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        IconButton(
+                            onClick = { if (fullscreen) onToggleFullscreen(false) else onBack() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("studio_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Quay về",
+                                tint = StudioTextPrimary
+                            )
+                        }
+
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = score.title,

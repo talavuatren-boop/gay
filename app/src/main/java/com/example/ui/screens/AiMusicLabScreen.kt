@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Pause
@@ -40,6 +41,8 @@ fun AiMusicLabScreen(
     audioImportInfo: AudioImportInfo?,
     transcriptionState: AiTranscriptionUiState,
     pendingSharedFileName: String?,
+    onBack: () -> Unit = {},
+    onPickSheetFileForOmr: () -> Unit = {},
     onPickVideoForTranscription: () -> Unit,
     onPickMediaFileForTranscription: () -> Unit,
     onTranscribeLoadedAudio: () -> Unit,
@@ -84,10 +87,22 @@ fun AiMusicLabScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f)
                         ) {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("ai_lab_back_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Quay về",
+                                    tint = StudioTextPrimary
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
@@ -113,7 +128,7 @@ fun AiMusicLabScreen(
                                     color = StudioTextPrimary
                                 )
                                 Text(
-                                    text = "Video / Share / Audio → Đúng nốt, Key, Nhịp & Ký hiệu",
+                                    text = "Video / PDF / Ảnh Sheet / Audio → Sheet, Waterfall & Bàn tay",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ChampagneGoldBright
                                 )
@@ -171,6 +186,30 @@ fun AiMusicLabScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("File Audio/Video", style = MaterialTheme.typography.labelLarge)
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onPickSheetFileForOmr,
+                        enabled = transcriptionState !is AiTranscriptionUiState.PreparingMedia &&
+                            transcriptionState !is AiTranscriptionUiState.Transcribing,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = ChampagneGoldContainer.copy(alpha = 0.45f),
+                            contentColor = ChampagneGoldBright
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("pick_sheet_omr_button")
+                    ) {
+                        Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Chuyển PDF / Ảnh Sheet → Waterfall & Bàn tay",
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
 
                     // Feature capability badges

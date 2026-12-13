@@ -565,4 +565,101 @@ class MusicEngineTest {
         assertTrue("Expected beamed eighth/sixteenth runs on page 1, got $totalBeams", totalBeams > 0)
         assertTrue(cache.systems.isNotEmpty())
     }
+
+    @Test
+    fun `midi parser handles RIFF RMID wrapper, orphan data bytes, percussion skip, and Format 1 hand split`() {
+        val sample = sampleScore()
+        val rawMidi = MidiCodec.encodeToMidi(sample)
+
+        // Wrap raw MIDI inside a RIFF RMID header
+        val riffHeader = "RIFF\u0000\u0000\u0000\u0000RMIDdata\u0000\u0000\u0000\u0000".toByteArray(Charsets.US_ASCII)
+        val wrapped = riffHeader + rawMidi
+        val parsedWrapped = MidiCodec.parseBytes(wrapped, "wrapped_test.rmi")
+        assertTrue(parsedWrapped.playbackEvents.isNotEmpty())
+        assertTrue(parsedWrapped.playbackEvents.any { it.hand == Hand.RIGHT })
+        assertTrue(parsedWrapped.playbackEvents.any { it.hand == Hand.LEFT })
+
+        // Craft a Format 0 track containing an orphaned data byte (0x40 with runningStatus == 0),
+        // a channel-10 drum note (0x99 36 100), and a real piano note C4 (0x90 60 96)
+        val craftedTrack = byteArrayOf(
+            0x00, 0x40, // delta 0, orphaned data byte (should skip cleanly without infinite loop)
+            0x00, 0x99.toByte(), 36, 100, // ch 10 percussion note on
+            0x60, 0x89.toByte(), 36, 0,   // ch 10 percussion note off
+            0x00, 0x90.toByte(), 60, 96,  // ch 0 C4 note on
+            0x60, 0x80.toByte(), 60, 0,   // ch 0 C4 note off
+            0x00, 0xFF.toByte(), 0x2F, 0x00
+        )
+        val header = byteArrayOf(
+            'M'.code.toByte(), 'T'.code.toByte(), 'h'.code.toByte(), 'd'.code.toByte(),
+            0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0.toByte(),
+            'M'.code.toByte(), 'T'.code.toByte(), 'r'.code.toByte(), 'k'.code.toByte(),
+            0, 0, 0, craftedTrack.size.toByte()
+        )
+        val parsedCrafted = MidiCodec.parseBytes(header + craftedTrack, "crafted.mid")
+        assertEquals(1, parsedCrafted.playbackEvents.size)
+        assertEquals(60, parsedCrafted.playbackEvents.first().midiNumber)
+    }
+
+    @Test
+    fun `musicxml parser strips UTF-8 BOM and pads empty measures cleanly`() {
+        val xmlWithBom = "\uFEFF" + """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <score-partwise version="3.1">
+              <work><work-title>BOM Test</work-title></work>
+              <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+              <part id="P1">
+                <measure number="1">
+                  <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+                  <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type><staff>1</staff></note>
+                </measure>
+                <measure number="2"></measure>
+              </part>
+            </score-partwise>
+        """.trimIndent()
+
+        val doc = MusicXmlParser.parseBytes(xmlWithBom.toByteArray(Charsets.UTF_8), "bom.xml")
+        assertEquals("BOM Test", doc.title)
+        assertEquals(2, doc.measures.size)
+        assertTrue(doc.measures[1].notes.any { it.isRest && it.hand == Hand.RIGHT })
+        assertTrue(doc.measures[1].notes.any { it.isRest && it.hand == Hand.LEFT })
+    }
+
+    @Test
+    fun `online sheet repository extracts mutopia files, subdirs, and github fallback paths`() {
+        val repo = com.example.data.repository.OnlineSheetRepository()
+        val catalog = repo.getVerifiedMutopiaCatalog()
+        assertTrue(catalog.any { it.format == com.example.data.repository.OnlineItemFormat.MIDI })
+        assertTrue(catalog.any { it.format == com.example.data.repository.OnlineItemFormat.PDF })
+        assertTrue(catalog.all { it.downloadUrl.startsWith("https://") })
+
+        val dirHtml = """
+            <html><body>
+              <a href="../">Parent Directory</a>
+              <a href="fur_elise-let.pdf">Letter</a>
+              <a href="fur_elise-a4.pdf">A4</a>
+              <a href="fur_elise.mid">MIDI</a>
+              <a href="sub_piece/">sub_piece/</a>
+            </body></html>
+        """.trimIndent()
+        assertEquals(
+            "https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/fur_elise-a4.pdf",
+            repo.extractPreferredFileUrlFromHtml("https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/", dirHtml, ".pdf", "elise")
+        )
+        assertEquals(
+            "https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/fur_elise.mid",
+            repo.extractPreferredFileUrlFromHtml("https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/", dirHtml, ".mid", "elise")
+        )
+        assertEquals(
+            listOf("https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/sub_piece/"),
+            repo.extractChildDirectoryUrls("https://www.mutopiaproject.org/ftp/BeethovenLv/WoO59/", dirHtml)
+        )
+
+        val ghHtml = """
+            <a href="/musetrainer/library/blob/master/Bach/Minuet%20in%20G.musicxml">Minuet</a>
+            <script>{"path":"Chopin/Waltz.mxl"}</script>
+        """.trimIndent()
+        val ghPaths = repo.extractScorePathsFromGitHubHtml(ghHtml)
+        assertTrue(ghPaths.contains("Bach/Minuet in G.musicxml"))
+        assertTrue(ghPaths.contains("Chopin/Waltz.mxl"))
+    }
 }

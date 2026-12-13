@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -133,6 +134,40 @@ class ScoreRepository(
         updated
     }
 
+    suspend fun saveConvertedScoreForEntity(sourceEntityId: String, doc: ScoreDocument): ScoreEntity = withContext(Dispatchers.IO) {
+        val existing = dao.getScoreById(sourceEntityId)
+        val alignedDoc = doc.copy(id = sourceEntityId)
+        val xmlString = MusicXmlSerializer.serialize(alignedDoc)
+        val outFile = File(libraryDir, "$sourceEntityId.musicxml")
+        outFile.writeText(xmlString, Charsets.UTF_8)
+
+        if (existing != null && existing.storageType == "FILE" && existing.storagePath != outFile.absolutePath) {
+            runCatching { File(existing.storagePath).delete() }
+        }
+
+        val updated = ScoreEntity(
+            id = sourceEntityId,
+            title = alignedDoc.title,
+            composer = alignedDoc.composer,
+            genre = existing?.genre?.takeIf { it.isNotBlank() && it != "Personal" } ?: alignedDoc.genre,
+            difficulty = "AI Sheet",
+            keyLabel = alignedDoc.keySignature.displayName,
+            timeLabel = alignedDoc.timeSignature.displayName,
+            tempoBpm = alignedDoc.tempoBpm,
+            measureCount = alignedDoc.measures.size,
+            sourceFormat = ScoreFormat.MUSIC_XML.name,
+            storageType = "FILE",
+            storagePath = outFile.absolutePath,
+            isFavorite = existing?.isFavorite ?: false,
+            isPersonal = true,
+            isPublicDomain = existing?.isPublicDomain ?: false,
+            lastOpenedAt = System.currentTimeMillis(),
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
+        )
+        dao.upsertScore(updated)
+        updated
+    }
+
     suspend fun createBlankScore(title: String = "Untitled Composition"): ScoreEntity = withContext(Dispatchers.IO) {
         val id = "custom_${UUID.randomUUID().toString().take(8)}"
         val blankMeasures = (1..4).map { num ->
@@ -239,16 +274,34 @@ class ScoreRepository(
 
         val ext = fileName.substringAfterLast('.', "").lowercase()
         val id = "imp_${UUID.randomUUID().toString().take(8)}"
-        val isPdf = ext == "pdf" || mime.contains("pdf") || isPdfBytes(bytes)
-        val isImage = ext in listOf("png", "jpg", "jpeg", "webp") || mime.startsWith("image/")
-        val isMidi = ext in listOf("mid", "midi") || mime.contains("midi") || isMidiBytes(bytes)
-        val isXml = ext in listOf("xml", "musicxml", "mxl") || mime.contains("xml") || mime.contains("musicxml") || isMxlZipBytes(bytes, ext)
+
+        val hasPdfMagic = isPdfBytes(bytes)
+        val hasMidiMagic = isMidiBytes(bytes)
+        val hasXmlMagic = isMusicXmlBytes(bytes, ext)
+        val hasImageMagic = isValidImageBytes(bytes)
+
+        val isPdf = hasPdfMagic || (ext == "pdf" || mime.contains("pdf"))
+        val isMidi = !hasPdfMagic && (hasMidiMagic || ext in listOf("mid", "midi") || mime.contains("midi"))
+        val isXml = !hasPdfMagic && !hasMidiMagic && (hasXmlMagic || ext in listOf("xml", "musicxml", "mxl") || mime.contains("xml") || mime.contains("musicxml"))
+        val isImage = !hasPdfMagic && !hasMidiMagic && !hasXmlMagic && (hasImageMagic || ext in listOf("png", "jpg", "jpeg", "webp") || mime.startsWith("image/"))
 
         return when {
             isPdf -> {
+                if (!hasPdfMagic) {
+                    throw IllegalArgumentException(
+                        "Tệp PDF không hợp lệ hoặc link tải về trang web lỗi thay vì file PDF."
+                    )
+                }
                 val dest = File(libraryDir, "$id.pdf")
                 dest.writeBytes(bytes)
-                val pages = countPdfPages(dest)
+                val pages = try {
+                    countPdfPagesStrict(dest)
+                } catch (e: Exception) {
+                    runCatching { dest.delete() }
+                    throw IllegalArgumentException(
+                        "Không thể đọc tệp PDF (tệp bị hỏng hoặc có mật khẩu bảo vệ): ${e.message ?: "Lỗi định dạng"}"
+                    )
+                }
                 val resolvedTitle = customTitle?.takeIf { it.isNotBlank() }
                     ?: fileName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim().ifBlank { "PDF Sheet" }
                 val entity = ScoreEntity(
@@ -272,6 +325,9 @@ class ScoreRepository(
                 entity
             }
             isImage -> {
+                if (!hasImageMagic) {
+                    throw IllegalArgumentException("Tệp ảnh bản nhạc không hợp lệ hoặc bị hỏng.")
+                }
                 val safeExt = if (ext in listOf("png", "jpg", "jpeg", "webp")) ext else "png"
                 val dest = File(libraryDir, "$id.$safeExt")
                 dest.writeBytes(bytes)
@@ -355,26 +411,37 @@ class ScoreRepository(
                 entity
             }
             else -> throw IllegalArgumentException(
-                "Unsupported file format '$ext'. Please choose MusicXML (.xml, .musicxml, .mxl), MIDI (.mid, .midi), PDF, PNG, or JPG."
+                "Định dạng '$ext' không được hỗ trợ. Hãy chọn MusicXML (.xml, .musicxml, .mxl), MIDI (.mid, .midi), PDF, PNG hoặc JPG."
             )
         }
     }
 
-    private fun countPdfPages(file: File): Int {
-        return runCatching {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { pdf ->
-                    pdf.pageCount.coerceAtLeast(1)
-                }
+    private fun countPdfPagesStrict(file: File): Int {
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { pdf ->
+                val count = pdf.pageCount
+                require(count > 0) { "PDF has 0 pages" }
+                count
             }
-        }.getOrDefault(1)
+        }
     }
 
-    private fun isMxlZipBytes(bytes: ByteArray, ext: String): Boolean {
-        if (ext == "mxl") return true
-        return bytes.size >= 4 &&
-            bytes[0] == 'P'.code.toByte() &&
-            bytes[1] == 'K'.code.toByte()
+    private fun isMusicXmlBytes(bytes: ByteArray, ext: String): Boolean {
+        if (bytes.size >= 2 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
+            return ext == "mxl" || bytes.size > 30
+        }
+        val head = bytes.copyOfRange(0, bytes.size.coerceAtMost(1024))
+            .toString(Charsets.UTF_8)
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        return head.startsWith("<score-partwise", ignoreCase = true) ||
+            head.startsWith("<score-timewise", ignoreCase = true) ||
+            (head.startsWith("<?xml", ignoreCase = true) && !head.contains("<html", ignoreCase = true))
+    }
+
+    private fun isValidImageBytes(bytes: ByteArray): Boolean {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        return opts.outWidth > 0 && opts.outHeight > 0
     }
 
     private fun resolveFileName(uri: Uri): String? {
@@ -390,18 +457,35 @@ class ScoreRepository(
     }
 
     private fun isPdfBytes(bytes: ByteArray): Boolean {
-        return bytes.size >= 4 &&
-            bytes[0] == '%'.code.toByte() &&
-            bytes[1] == 'P'.code.toByte() &&
-            bytes[2] == 'D'.code.toByte() &&
-            bytes[3] == 'F'.code.toByte()
+        val limit = (bytes.size - 5).coerceAtMost(1024)
+        if (limit < 0) return false
+        for (i in 0..limit) {
+            if (bytes[i] == '%'.code.toByte() &&
+                bytes[i + 1] == 'P'.code.toByte() &&
+                bytes[i + 2] == 'D'.code.toByte() &&
+                bytes[i + 3] == 'F'.code.toByte() &&
+                bytes[i + 4] == '-'.code.toByte()
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isMidiBytes(bytes: ByteArray): Boolean {
-        return bytes.size >= 4 &&
-            bytes[0] == 'M'.code.toByte() &&
+        if (bytes.size < 4) return false
+        val isMThd = bytes[0] == 'M'.code.toByte() &&
             bytes[1] == 'T'.code.toByte() &&
             bytes[2] == 'h'.code.toByte() &&
             bytes[3] == 'd'.code.toByte()
+        if (isMThd) return true
+        val isRiff = bytes.size >= 16 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+        if (!isRiff) return false
+        val head = bytes.copyOfRange(0, bytes.size.coerceAtMost(256)).toString(Charsets.US_ASCII)
+        return head.contains("RMID") || head.contains("MThd")
     }
 }

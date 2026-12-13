@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -18,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -99,6 +101,10 @@ fun HomeLibraryScreen(
         }
     }
 
+    BackHandler(enabled = activeTab == LibrarySourceTab.ONLINE) {
+        activeTab = LibrarySourceTab.LOCAL
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -157,7 +163,7 @@ fun HomeLibraryScreen(
                             }
                             DropdownMenu(expanded = showImportMenu, onDismissRequest = { showImportMenu = false }) {
                                 DropdownMenuItem(
-                                    text = { Text("Import Local File (.xml / .mid / .pdf)") },
+                                    text = { Text("Import (.xml / .mid / .pdf / ảnh)") },
                                     leadingIcon = { Icon(Icons.Outlined.UploadFile, null) },
                                     onClick = {
                                         showImportMenu = false
@@ -405,18 +411,38 @@ fun HomeLibraryScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Online Public-Domain Repository",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = StudioTextPrimary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "Live downloads from Mutopia Project (Urtext PDFs) & GitHub musetrainer (MusicXML/MIDI).",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = StudioTextSecondary
-                                    )
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = { activeTab = LibrarySourceTab.LOCAL },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("online_back_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "Quay về My Library",
+                                            tint = StudioTextPrimary
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Online Public-Domain Repository",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = StudioTextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Tải Mutopia MIDI/PDF & GitHub MusicXML → tự chuyển thành Sheet, Waterfall & Bàn tay.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = StudioTextSecondary
+                                        )
+                                    }
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     IconButton(

@@ -11,6 +11,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
@@ -31,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.SheetConversionUiState
 import com.example.audio.HandPlaybackMode
 import com.example.audio.PlaybackEngine
 import com.example.audio.PlaybackState
@@ -65,7 +68,10 @@ private class LiveHandsFrameState {
 fun VirtualHandsScreen(
     activeContent: LoadedScoreContent?,
     playbackState: PlaybackState,
-    playbackEngine: PlaybackEngine
+    playbackEngine: PlaybackEngine,
+    sheetConversionState: SheetConversionUiState = SheetConversionUiState.Idle,
+    onBack: () -> Unit = {},
+    onConvertActiveReference: () -> Unit = {}
 ) {
     val score = (activeContent as? LoadedScoreContent.Notation)?.score
     val context = LocalContext.current
@@ -254,10 +260,22 @@ fun VirtualHandsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("hands_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Quay về",
+                            tint = StudioTextPrimary
+                        )
+                    }
                     HandLiveNotePill(
                         label = "LH",
                         notes = activeChipEvents.filter { it.hand == Hand.LEFT }.joinToString(" ") {
@@ -306,6 +324,45 @@ fun VirtualHandsScreen(
                     }
                 }
                 HorizontalDivider(thickness = 0.7.dp, color = StudioHairlineGold.copy(alpha = 0.45f))
+            }
+        }
+
+        if (score == null && (activeContent is LoadedScoreContent.PdfReference || activeContent is LoadedScoreContent.ImageReference)) {
+            val isConverting = sheetConversionState is SheetConversionUiState.Converting
+            Surface(
+                color = ChampagneGoldContainer.copy(alpha = 0.85f),
+                border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isConverting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ChampagneGoldBright)
+                    } else {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = ChampagneGoldBright, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = if (isConverting) {
+                            "AI đang chuyển PDF/ảnh sang ngón tay 3D..."
+                        } else {
+                            "Bản PDF/Ảnh chưa có dữ liệu nốt cho Bàn tay."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!isConverting) {
+                        TextButton(onClick = onConvertActiveReference, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("Chuyển AI", style = MaterialTheme.typography.labelMedium, color = ChampagneGoldBright, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         }
 
