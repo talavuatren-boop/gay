@@ -298,7 +298,7 @@ class GeminiPianoTranscriber(private val context: Context) {
         jsonText: String,
         payload: PreparedMediaPayload
     ): Pair<ScoreDocument, AiTranscriptionReport> {
-        val root = JSONObject(jsonText)
+        val root = JSONObject(jsonText.trim())
         val rawTitle = root.optString("title", "").trim()
         val title = rawTitle.ifBlank {
             payload.fileName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim().ifBlank { "AI Piano Transcription" }
@@ -660,7 +660,15 @@ class GeminiPianoTranscriber(private val context: Context) {
                 if (writtenEstimate > MAX_EXTRACTED_AUDIO_BYTES) break
                 info.size = sampleSize
                 info.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                info.flags = extractor.sampleFlags
+                var muxFlags = 0
+                val sampleFlags = extractor.sampleFlags
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                }
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+                    muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                }
+                info.flags = muxFlags
                 muxer.writeSampleData(muxTrack, buffer, info)
                 extractor.advance()
             }
